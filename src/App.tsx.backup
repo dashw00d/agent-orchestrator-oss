@@ -1,0 +1,2015 @@
+import { useEffect, useState, useCallback, useRef, lazy, Suspense, useMemo } from 'react'
+import {
+  fetchState,
+  listSessions,
+  testConnection,
+  listProjects,
+  createProject,
+  updateProject,
+  listTasks,
+  createTask,
+  updateTask,
+  deleteTask,
+  createBlocker,
+  listPhases,
+  listRoles,
+  readPrompts,
+  writePhases,
+  writeRoles,
+  writePrompts,
+  spawnAgent,
+  listAgents,
+  getSessionHistory,
+  createEscalation,
+  sendToSession,
+  listCheckpoints,
+  writeCheckpoint,
+  listBlockers as listAutonomyBlockers,
+  listOverrides,
+  listPatterns,
+  listEscalations,
+  readRecoveryStrategies,
+  readEscalationRules,
+  listAuditEvents,
+  writeAuditEvent,
+  writeOverrideDirective,
+  type SessionInfo
+} from './utils/apiClient'
+import { MessageComposer } from './components/MessageComposer'
+import { SessionHistoryModal } from './components/SessionHistoryModal'
+import { registerServiceWorker, swManager, type ServiceWorkerStatus } from './utils/serviceWorkerUtils'
+import type { BuildState, Task, TaskNote, ProgressEntry, TurnLogEntry, Blocker } from './types/state'
+import type { ProjectConfig, PhaseDefinition, RoleDefinition, SpecialistPrompt } from './types/projects'
+import type { AgentInfo } from './types/agents'
+import type { SessionEvent } from './types/sessions'
+import type {
+  Checkpoint,
+  Blocker as AutonomyBlocker,
+  OverrideDirective,
+  PatternDocument,
+  EscalationEvent,
+  RecoveryStrategy,
+  EscalationRules,
+  AuditEvent
+} from './types/autonomy'
+import ErrorBoundary from './components/ErrorBoundary'
+import type { DashboardSettings } from './components/SettingsPanel'
+import { useKeyboardShortcuts, type KeyboardAction } from './hooks/useKeyboardShortcuts'
+import { useBlockerAlert } from './hooks/useBlockerAlert'
+import { useTheme } from './hooks/useTheme'
+import { MobileNav } from './components/MobileNav'
+import { ToastContainer } from './components/Toast'
+import { useToast } from './hooks/useToast'
+import { getCachedAutonomyState, syncAutonomyCache } from './utils/autonomyCache'
+import { EscalationNotifications } from './components/EscalationNotifications'
+import { Sidebar, type NavSection } from './components/Sidebar'
+import { DashboardHeader } from './components/DashboardHeader'
+import { OverviewPage } from './components/OverviewPage'
+import { TasksPage } from './components/TasksPage'
+import { SessionsPage } from './components/SessionsPage'
+import { ConfigPage } from './components/ConfigPage'
+import { PerformanceMonitor, ProfiledComponent } from './components/PerformanceMonitor'
+
+// Lazy load components that aren't needed on initial render
+const HelpModal = lazy(() => import('./components/HelpModal').then(m => ({ default: m.HelpModal })))
+const KeyboardShortcutsHelp = lazy(() => import('./components/KeyboardShortcutsHelp').then(m => ({ default: m.KeyboardShortcutsHelp })))
+const SettingsPanel = lazy(() => import('./components/SettingsPanel').then(m => ({ default: m.SettingsPanel })))
+const CommandPalette = lazy(() => import('./components/CommandPalette').then(m => ({ default: m.CommandPalette })))
+const GlobalSearch = lazy(() => import('./components/GlobalSearch'))
+const QuickActions = lazy(() => import('./components/QuickActions').then(m => ({ default: m.QuickActions })))
+const AutonomyDashboard = lazy(() => import('./components/AutonomyDashboard').then(m => ({ default: m.AutonomyDashboard })))
+
+/**
+ * Loading fallback for lazy-loaded components
+ */
+function LazyLoadingFallback() {
+  return (
+    <div className="flex items-center justify-center p-4">
+      <div className="animate-spin rounded-full h-6 w-6 border-b-2 border-cyan-500"></div>
+    </div>
+  )
+}
+
+type ConnectionHealth = 'healthy' | 'degraded' | 'disconnected'
+type GatewayStatus = 'unknown' | 'healthy' | 'offline'
+type CompactionInfo = { count: number; lastCompactionAt?: string }
+
+const COMPACTION_STORAGE_KEY = 'agent-orchestrator-compaction-history'
+const ESCALATION_DISMISS_KEY = 'agent-orchestrator-escalation-dismissed'
+const ACTIVE_PROJECT_KEY = 'agent-orchestrator-active-project'
+const ACTIVE_VIEW_KEY = 'agent-orchestrator-active-section'
+const SIDEBAR_COLLAPSED_KEY = 'agent-orchestrator-sidebar-collapsed'
+
+/**
+ * Load settings from localStorage with fallback to defaults
+ */
+function loadSettings(): DashboardSettings {
+  try {
+    const saved = localStorage.getItem('dashboard-settings')
+    if (saved) {
+      return JSON.parse(saved) as DashboardSettings
+    }
+  } catch (err) {
+    console.error('Failed to load settings from localStorage:', err)
+  }
+
+  // Return defaults if no saved settings or parse failed
+  return {
+    refreshInterval: 10000,
+    theme: 'dark',
+    soundEnabled: true,
+    notificationsEnabled: true,
+    performanceMonitoring: false,
+    virtualScrolling: false,
+  }
+}
+
+/**
+ * Load last active nav section from localStorage
+ */
+function loadActiveSection(): NavSection {
+  try {
+    const saved = localStorage.getItem(ACTIVE_VIEW_KEY)
+    if (saved && ['overview', 'tasks', 'sessions', 'autonomy', 'config'].includes(saved)) {
+      return saved as NavSection
+    }
+    // Migration from old view keys
+    const legacySaved = localStorage.getItem('dashboard-active-tab') || localStorage.getItem('agent-orchestrator-active-view')
+    if (legacySaved === 'ops') return 'sessions'
+    if (legacySaved === 'tasks') return 'tasks'
+    if (legacySaved === 'autonomy') return 'autonomy'
+  } catch (err) {
+    console.error('Failed to load active section from localStorage:', err)
+  }
+  return 'overview'
+}
+
+function loadSidebarCollapsed(): boolean {
+  try {
+    const saved = localStorage.getItem(SIDEBAR_COLLAPSED_KEY)
+    return saved === 'true'
+  } catch {
+    return false
+  }
+}
+
+function loadCompactionHistory(): Record<string, CompactionInfo> {
+  try {
+    const saved = localStorage.getItem(COMPACTION_STORAGE_KEY)
+    if (saved) {
+      return JSON.parse(saved) as Record<string, CompactionInfo>
+    }
+  } catch (err) {
+    console.error('Failed to load compaction history:', err)
+  }
+  return {}
+}
+
+function loadDismissedEscalations(): Set<string> {
+  try {
+    const saved = localStorage.getItem(ESCALATION_DISMISS_KEY)
+    if (saved) {
+      const parsed = JSON.parse(saved)
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((id) => typeof id === 'string'))
+      }
+    }
+  } catch (err) {
+    console.error('Failed to load dismissed escalations:', err)
+  }
+  return new Set()
+}
+
+function loadActiveProjectId(): string | null {
+  try {
+    const saved = localStorage.getItem(ACTIVE_PROJECT_KEY)
+    return saved || null
+  } catch (err) {
+    console.error('Failed to load active project from localStorage:', err)
+  }
+  return null
+}
+
+function persistActiveProjectId(projectId: string | null) {
+  try {
+    if (projectId) {
+      localStorage.setItem(ACTIVE_PROJECT_KEY, projectId)
+    } else {
+      localStorage.removeItem(ACTIVE_PROJECT_KEY)
+    }
+  } catch (err) {
+    console.error('Failed to persist active project:', err)
+  }
+}
+
+function App() {
+  const [state, setState] = useState<BuildState | null>(null)
+  const [tasks, setTasks] = useState<Task[]>([])
+  const [projects, setProjects] = useState<ProjectConfig[]>([])
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(loadActiveProjectId())
+  const [projectPhases, setProjectPhases] = useState<PhaseDefinition[]>([])
+  const [projectRoles, setProjectRoles] = useState<RoleDefinition[]>([])
+  const [projectPrompts, setProjectPrompts] = useState<SpecialistPrompt[]>([])
+  const [projectLoading, setProjectLoading] = useState(false)
+  const [progress, setProgress] = useState<ProgressEntry[]>([])
+  const [turnLog, setTurnLog] = useState<TurnLogEntry[]>([])
+  const [blockers, setBlockers] = useState<Blocker[]>([])
+  const [autonomyCheckpoints, setAutonomyCheckpoints] = useState<Checkpoint[]>([])
+  const [autonomyBlockers, setAutonomyBlockers] = useState<AutonomyBlocker[]>([])
+  const [autonomyOverrides, setAutonomyOverrides] = useState<OverrideDirective[]>([])
+  const [autonomyLoading, setAutonomyLoading] = useState(false)
+  const [autonomyPatterns, setAutonomyPatterns] = useState<PatternDocument[]>([])
+  const [autonomyEscalations, setAutonomyEscalations] = useState<EscalationEvent[]>([])
+  const [autonomyRecovery, setAutonomyRecovery] = useState<RecoveryStrategy[]>([])
+  const [autonomyRules, setAutonomyRules] = useState<EscalationRules | null>(null)
+  const [autonomyAuditEvents, setAutonomyAuditEvents] = useState<AuditEvent[]>([])
+  const [autonomyLastSync, setAutonomyLastSync] = useState<Date | null>(null)
+  const [error, setError] = useState<string>('')
+  const [loading, setLoading] = useState(true)
+  const [agents, setAgents] = useState<AgentInfo[]>([])
+  const [agentsLoading, setAgentsLoading] = useState(false)
+  const [sessionEvents, setSessionEvents] = useState<SessionEvent[]>([])
+  const [activeSection, setActiveSection] = useState<NavSection>(loadActiveSection())
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(loadSidebarCollapsed())
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
+  const [lastUpdate, setLastUpdate] = useState<Date | null>(null)
+  const [secondsUntilRefresh, setSecondsUntilRefresh] = useState(10)
+  const [isRefreshing, setIsRefreshing] = useState(false)
+  const [isHelpOpen, setIsHelpOpen] = useState(false)
+  const [isShortcutsHelpOpen, setIsShortcutsHelpOpen] = useState(false)
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false)
+  const [isGlobalSearchOpen, setIsGlobalSearchOpen] = useState(false)
+  const [settings, setSettings] = useState<DashboardSettings>(loadSettings())
+  const [previousBlockerCount, setPreviousBlockerCount] = useState(0)
+  const [connectionHealth, setConnectionHealth] = useState<ConnectionHealth>('healthy')
+  const [consecutiveFailures, setConsecutiveFailures] = useState(0)
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus>('unknown')
+  const [swStatus, setSwStatus] = useState<ServiceWorkerStatus>({
+    registered: false,
+    updateAvailable: false,
+    offline: false,
+    error: null,
+  })
+
+  // Sessions state for Gateway integration
+  const [sessions, setSessions] = useState<SessionInfo[]>([])
+  const [selectedSessionKey, setSelectedSessionKey] = useState<string | null>(null)
+  const [isMessageComposerOpen, setIsMessageComposerOpen] = useState(false)
+  const [targetSession, setTargetSession] = useState<string | undefined>()
+  const [compactionHistory, setCompactionHistory] = useState<Record<string, CompactionInfo>>(loadCompactionHistory())
+  const [historySession, setHistorySession] = useState<SessionInfo | null>(null)
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false)
+  const pendingSessionUpdatesRef = useRef<Record<string, SessionInfo>>({})
+  const gatewayCheckedRef = useRef(false)
+  const cacheHydratedRef = useRef(false)
+  const initialRefreshRef = useRef(false)
+  const gatewayOfflineNotifiedRef = useRef(false)
+  const lastAutonomyFetchRef = useRef(0)
+  const autoDispatchLockRef = useRef(false)
+  const sessionHistoryPollRef = useRef<number | null>(null)
+  const lastStandupSentRef = useRef(0)
+  const [dismissedEscalations, setDismissedEscalations] = useState<Set<string>>(loadDismissedEscalations())
+
+  // Initialize theme system (applies CSS variables for accent colors)
+  useTheme()
+
+  // Toast notifications
+  const toast = useToast()
+
+  // Memoize derived state to prevent unnecessary recalculations
+  const reviewTaskCount = useMemo(() => 
+    tasks.filter((task) => task.status === 'review').length, 
+    [tasks]
+  )
+
+  const activeSessions = useMemo(() => 
+    sessions.filter(s => s.updatedAt && Date.now() - new Date(s.updatedAt).getTime() < 5 * 60 * 1000),
+    [sessions]
+  )
+
+  const activeProject = useMemo(() => 
+    projects.find((project) => project.id === activeProjectId) ?? null,
+    [projects, activeProjectId]
+  )
+
+  useEffect(() => {
+    if (cacheHydratedRef.current) return
+    cacheHydratedRef.current = true
+    getCachedAutonomyState()
+      .then((cached) => {
+        if (cached.checkpoints.length) setAutonomyCheckpoints(cached.checkpoints)
+        if (cached.blockers.length) setAutonomyBlockers(cached.blockers)
+        if (cached.overrides.length) setAutonomyOverrides(cached.overrides)
+        if (cached.patterns.length) setAutonomyPatterns(cached.patterns)
+        if (cached.escalations.length) setAutonomyEscalations(cached.escalations)
+        if (cached.recoveryStrategies.length) setAutonomyRecovery(cached.recoveryStrategies)
+        if (cached.auditEvents.length) setAutonomyAuditEvents(cached.auditEvents)
+      })
+      .catch(() => {
+        // Cache optional; ignore failures
+      })
+  }, [])
+
+  useEffect(() => {
+    if (!sessions.length) {
+      if (selectedSessionKey !== null) {
+        setSelectedSessionKey(null)
+      }
+      return
+    }
+    if (selectedSessionKey && sessions.some((session) => session.sessionKey === selectedSessionKey)) {
+      return
+    }
+    setSelectedSessionKey(sessions[0].sessionKey)
+  }, [sessions, selectedSessionKey])
+
+  const refreshProjects = useCallback(async () => {
+    setProjectLoading(true)
+    try {
+      const projectList = await listProjects()
+      setProjects(projectList)
+
+      let nextProjectId = activeProjectId
+      if (!nextProjectId || !projectList.find((project) => project.id === nextProjectId)) {
+        nextProjectId = projectList[0]?.id ?? null
+        setActiveProjectId(nextProjectId)
+        persistActiveProjectId(nextProjectId)
+        if (!nextProjectId) {
+          setTasks([])
+          setProjectPhases([])
+          setProjectRoles([])
+          setProjectPrompts([])
+          return
+        }
+      }
+
+      const activeProject = projectList.find((project) => project.id === nextProjectId) ?? null
+      const [taskList, phases, roles, prompts] = await Promise.all([
+        nextProjectId ? listTasks(nextProjectId) : Promise.resolve([]),
+        listPhases(activeProject),
+        listRoles(activeProject),
+        readPrompts(activeProject),
+      ])
+      setTasks(taskList)
+      setProjectPhases(phases)
+      setProjectRoles(roles)
+      setProjectPrompts(prompts)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Failed to load projects'
+      toast.error(message, 4000)
+    } finally {
+      setProjectLoading(false)
+    }
+  }, [activeProjectId, toast])
+
+  useEffect(() => {
+    refreshProjects()
+  }, [refreshProjects])
+
+  // Blocker alert sound (plays when new blockers appear)
+  const { testAlert, isSupported: isAudioSupported } = useBlockerAlert(blockers.length, {
+    soundEnabled: settings.soundEnabled,
+  })
+
+  // Settings change handler with toast notification
+  const handleSettingsChange = useCallback((newSettings: DashboardSettings) => {
+    setSettings(newSettings)
+    toast.success('Settings saved', 2000)
+  }, [toast, writeAuditEvent])
+
+  const handleDismissEscalation = useCallback((id: string) => {
+    setDismissedEscalations((prev) => {
+      const next = new Set(prev)
+      next.add(id)
+      try {
+        localStorage.setItem(ESCALATION_DISMISS_KEY, JSON.stringify(Array.from(next)))
+      } catch (err) {
+        console.error('Failed to persist dismissed escalations:', err)
+      }
+      return next
+    })
+
+    const escalation = autonomyEscalations.find((event) => event.escalationId === id)
+    if (escalation) {
+      const auditEvent: AuditEvent = {
+        id: `escalation-dismissed-${id}-${Date.now()}`,
+        type: 'escalation_dismissed',
+        createdAt: new Date().toISOString(),
+        actor: 'human',
+        taskId: escalation.taskId,
+        escalationId: escalation.escalationId,
+        message: 'Escalation notification dismissed'
+      }
+      writeAuditEvent(auditEvent).then((auditResult) => {
+        if (auditResult.ok) {
+          setAutonomyAuditEvents((prev) => [auditEvent, ...prev])
+        }
+      }).catch(() => {
+        // audit is best-effort
+      })
+    }
+  }, [autonomyEscalations, writeAuditEvent])
+
+  const handleOverrideWrite = useCallback(async (directive: OverrideDirective) => {
+    const result = await writeOverrideDirective(directive)
+    if (result.ok) {
+      setAutonomyOverrides((prev) => {
+        const next = prev.filter(item => item.taskId !== directive.taskId)
+        next.unshift(directive)
+        return next
+      })
+      const auditEvent: AuditEvent = {
+        id: `override-${directive.taskId}-${Date.now()}`,
+        type: 'override',
+        createdAt: new Date().toISOString(),
+        actor: 'human',
+        taskId: directive.taskId,
+        message: `Override ${directive.action} issued`,
+        details: { action: directive.action }
+      }
+      writeAuditEvent(auditEvent).then((auditResult) => {
+        if (auditResult.ok) {
+          setAutonomyAuditEvents((prev) => [auditEvent, ...prev])
+        }
+      }).catch(() => {
+        // audit is best-effort
+      })
+      const modeLabel = result.mode === 'file_write' ? 'workspace' : 'agent'
+      toast.success(`Override sent via ${modeLabel}`, 3000)
+    } else {
+      toast.error(result.error ? `Override failed: ${result.error}` : 'Override failed', 5000)
+    }
+  }, [toast, writeAuditEvent])
+
+  const handleProjectSelect = useCallback((projectId: string) => {
+    const nextId = projectId || null
+    setActiveProjectId(nextId)
+    persistActiveProjectId(nextId)
+  }, [])
+
+  const handleCreateProject = useCallback(async (values: Partial<ProjectConfig>) => {
+    const created = await createProject(values)
+    if (!created) {
+      toast.error('Failed to create project', 4000)
+      return
+    }
+    toast.success('Project created', 2500)
+    setProjects((prev) => [...prev, created].sort((a, b) => a.name.localeCompare(b.name)))
+    setActiveProjectId(created.id)
+    persistActiveProjectId(created.id)
+    refreshProjects()
+  }, [refreshProjects, toast])
+
+  const handleUpdateProject = useCallback(async (patch: Partial<ProjectConfig>) => {
+    if (!activeProject) return
+    const updated = await updateProject(activeProject.id, { ...activeProject, ...patch })
+    if (!updated) {
+      toast.error('Failed to update project', 4000)
+      return
+    }
+    setProjects((prev) => prev.map((project) => (project.id === updated.id ? updated : project)))
+    toast.success('Project updated', 2000)
+  }, [activeProject, toast])
+
+  const handleSavePhases = useCallback(async (next: PhaseDefinition[]) => {
+    if (!activeProject) return
+    const ok = await writePhases(activeProject, next)
+    if (!ok) {
+      toast.error('Failed to save phases', 4000)
+      return
+    }
+    setProjectPhases(next)
+    toast.success('Phases saved', 2000)
+  }, [activeProject, toast])
+
+  const handleSaveRoles = useCallback(async (next: RoleDefinition[]) => {
+    if (!activeProject) return
+    const ok = await writeRoles(activeProject, next)
+    if (!ok) {
+      toast.error('Failed to save roles', 4000)
+      return
+    }
+    setProjectRoles(next)
+    toast.success('Roles saved', 2000)
+  }, [activeProject, toast])
+
+  const handleSavePrompts = useCallback(async (next: SpecialistPrompt[]) => {
+    if (!activeProject) return
+    const ok = await writePrompts(activeProject, next)
+    if (!ok) {
+      toast.error('Failed to save prompts', 4000)
+      return
+    }
+    setProjectPrompts(next)
+    toast.success('Prompts saved', 2000)
+  }, [activeProject, toast])
+
+  const handleCreateTask = useCallback(async (values: Partial<Task>) => {
+    const projectId = values.projectId || activeProjectId
+    if (!projectId) {
+      toast.error('Select a project before creating tasks', 3000)
+      return
+    }
+    const created = await createTask({ ...values, projectId })
+    if (!created) {
+      toast.error('Failed to create task', 4000)
+      return
+    }
+    setTasks((prev) => [created, ...prev])
+  }, [activeProjectId, toast])
+
+  const handleUpdateTask = useCallback(async (id: string, patch: Partial<Task>) => {
+    const updated = await updateTask(id, patch)
+    if (!updated) {
+      toast.error('Failed to update task', 4000)
+      return
+    }
+    setTasks((prev) => prev.map((task) => (task.id === id ? updated : task)))
+  }, [toast])
+
+  const handleDeleteTask = useCallback(async (id: string) => {
+    const ok = await deleteTask(id)
+    if (!ok) {
+      toast.error('Failed to delete task', 4000)
+      return
+    }
+    setTasks((prev) => prev.filter((task) => task.id !== id))
+  }, [toast])
+
+  const handleAddNote = useCallback(async (id: string, note: TaskNote) => {
+    const target = tasks.find((task) => task.id === id)
+    if (!target) return
+    const updatedNotes = [...(target.notes || []), note]
+    const updated = await updateTask(id, { notes: updatedNotes })
+    if (!updated) {
+      toast.error('Failed to add note', 4000)
+      return
+    }
+    setTasks((prev) => prev.map((task) => (task.id === id ? updated : task)))
+  }, [tasks, toast])
+
+  const handleApproveTask = useCallback(async (id: string) => {
+    const updated = await updateTask(id, { status: 'done', completedAt: new Date().toISOString() })
+    if (!updated) {
+      toast.error('Failed to approve task', 4000)
+      return
+    }
+    setTasks((prev) => prev.map((task) => (task.id === id ? updated : task)))
+    toast.success('Task approved', 2000)
+  }, [toast])
+
+  const handleRequestChanges = useCallback(async (id: string, noteText: string) => {
+    const target = tasks.find((task) => task.id === id)
+    if (!target) return
+    const updatedNotes: TaskNote[] = [
+      ...(target.notes || []),
+      {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        text: noteText || 'Requested changes',
+        createdAt: new Date().toISOString(),
+        createdBy: 'human',
+      },
+    ]
+    const updated = await updateTask(id, { status: 'ready', notes: updatedNotes })
+    if (!updated) {
+      toast.error('Failed to request changes', 4000)
+      return
+    }
+    setTasks((prev) => prev.map((task) => (task.id === id ? updated : task)))
+    toast.success('Changes requested', 2000)
+  }, [tasks, toast])
+
+  const handleCreateBlocker = useCallback(async (values: { title: string; description: string; severity: 'low' | 'medium' | 'high' | 'critical'; taskId?: string }) => {
+    const created = await createBlocker(values)
+    if (!created) {
+      toast.error('Failed to create blocker', 4000)
+      return
+    }
+    setAutonomyBlockers((prev) => [created, ...prev])
+    toast.success('Blocker created', 2500)
+  }, [toast])
+
+  const handleDispatchTask = useCallback(async (task: Task, role?: string, model?: string) => {
+    const resolvedRole = role || task.assignedRole || activeProject?.currentRole
+    const prompt = projectPrompts.find((entry) =>
+      [entry.role, entry.key, entry.label].filter(Boolean).some((value) =>
+        String(value).toLowerCase() === String(resolvedRole || '').toLowerCase()
+      )
+    )
+    const agentMatch = task.assignedAgent
+      ? agents.find((agent) => agent.id === task.assignedAgent)
+      : agents.find((agent) =>
+          [agent.id, agent.name, agent.identity?.name].filter(Boolean).some((value) =>
+            String(value).toLowerCase() === String(resolvedRole || '').toLowerCase()
+          )
+        )
+    const result = await spawnAgent(task, {
+      role: resolvedRole,
+      model: model || prompt?.model,
+      prompt: prompt?.prompt,
+      agentId: agentMatch?.id,
+      project: activeProject ?? undefined,
+    })
+    if (!result.ok) {
+      toast.error(result.error || 'Failed to dispatch agent', 4000)
+      return
+    }
+    toast.success('Agent dispatched', 2500)
+    const checkpoint: Checkpoint = {
+      taskId: task.id,
+      sessionKey: result.sessionKey || task.sessionKey || 'pending',
+      status: 'in_progress',
+      stepsCompleted: [],
+      currentStep: {
+        step: 1,
+        description: 'Task dispatched',
+        startedAt: new Date().toISOString(),
+      },
+      metadata: {
+        createdAt: new Date().toISOString(),
+        lastUpdated: new Date().toISOString(),
+        totalSteps: 1,
+        phase: task.phase || activeProject?.currentPhase || 'foundation',
+        complexity: task.complexity || 'M',
+        agentRole: resolvedRole || 'implementer',
+        model: model || prompt?.model,
+      },
+      confidence: typeof task.confidence === 'number' ? task.confidence : 0.5,
+      riskLevel: 'low',
+    }
+    writeCheckpoint(checkpoint).then((ok) => {
+      if (ok) {
+        setAutonomyCheckpoints((prev) => {
+          const next = prev.filter((entry) => entry.taskId !== task.id)
+          next.unshift(checkpoint)
+          return next
+        })
+      }
+    })
+    if (task.status !== 'in-progress') {
+      handleUpdateTask(task.id, {
+        status: 'in-progress',
+        assignedRole: resolvedRole ?? task.assignedRole,
+        assignedAgent: agentMatch?.id ?? task.assignedAgent,
+        sessionKey: result.sessionKey ?? task.sessionKey,
+      })
+    } else if (result.sessionKey) {
+      handleUpdateTask(task.id, { sessionKey: result.sessionKey })
+    }
+  }, [activeProject, agents, handleUpdateTask, projectPrompts, toast])
+
+  const mergeSessionsWithPending = useCallback((nextSessions: SessionInfo[]) => {
+    const pending = pendingSessionUpdatesRef.current
+    const merged = nextSessions.map((session) => {
+      const optimistic = pending[session.sessionKey]
+      if (!optimistic) return session
+      const optimisticTime = optimistic.updatedAt ? new Date(optimistic.updatedAt).getTime() : 0
+      const sessionTime = session.updatedAt ? new Date(session.updatedAt).getTime() : 0
+      if (optimisticTime > sessionTime) {
+        return { ...session, ...optimistic }
+      }
+      delete pending[session.sessionKey]
+      return session
+    })
+
+    Object.entries(pending).forEach(([sessionKey, optimistic]) => {
+      const exists = merged.some(session => session.sessionKey === sessionKey)
+      if (!exists) {
+        merged.push(optimistic)
+      }
+    })
+
+    return merged
+  }, [])
+
+  const updateCompactionHistory = useCallback((nextSessions: SessionInfo[]) => {
+    const nextHistory: Record<string, CompactionInfo> = { ...compactionHistory }
+    const now = new Date().toISOString()
+
+    nextSessions.forEach((session) => {
+      const prev = nextHistory[session.sessionKey]
+      const count = session.compactionCount ?? 0
+      if (!prev) {
+        nextHistory[session.sessionKey] = { count, lastCompactionAt: count > 0 ? now : undefined }
+        return
+      }
+
+      if (count > prev.count) {
+        nextHistory[session.sessionKey] = { count, lastCompactionAt: session.updatedAt || now }
+      } else {
+        nextHistory[session.sessionKey] = { ...prev, count }
+      }
+    })
+
+    setCompactionHistory(nextHistory)
+    try {
+      localStorage.setItem(COMPACTION_STORAGE_KEY, JSON.stringify(nextHistory))
+    } catch (err) {
+      console.error('Failed to persist compaction history:', err)
+    }
+  }, [compactionHistory])
+
+  // Refresh function to reload all state
+  const refresh = useCallback(async (options?: { force?: boolean }) => {
+    const force = options?.force ?? false
+    if (!force && gatewayStatus === 'offline') {
+      return
+    }
+    const hadData =
+      Boolean(state) ||
+      tasks.length > 0 ||
+      progress.length > 0 ||
+      blockers.length > 0 ||
+      turnLog.length > 0 ||
+      sessions.length > 0 ||
+      agents.length > 0 ||
+      autonomyCheckpoints.length > 0 ||
+      autonomyBlockers.length > 0 ||
+      autonomyOverrides.length > 0 ||
+      autonomyPatterns.length > 0 ||
+      autonomyEscalations.length > 0 ||
+      autonomyRecovery.length > 0 ||
+      Boolean(autonomyRules) ||
+      autonomyAuditEvents.length > 0
+
+    try {
+      setIsRefreshing(true)
+      setAgentsLoading(true)
+      let hadFailure = false
+      let didUpdateTimestamp = false
+      const currentProject = projects.find((project) => project.id === activeProjectId) ?? null
+
+      const now = Date.now()
+      const shouldFetchAutonomy = now - lastAutonomyFetchRef.current > 5000
+      if (shouldFetchAutonomy) {
+        lastAutonomyFetchRef.current = now
+      }
+
+      setAutonomyLoading(shouldFetchAutonomy)
+
+      const [
+        stateResult,
+        sessionsResult,
+        agentsResult,
+        checkpointsResult,
+        autonomyBlockersResult,
+        overridesResult,
+        patternsResult,
+        escalationsResult,
+        recoveryResult,
+        rulesResult,
+        auditResult
+      ] = await Promise.allSettled([
+        fetchState(),
+        listSessions(50, { throwOnError: true }),
+        listAgents(),
+        shouldFetchAutonomy ? listCheckpoints() : Promise.resolve(autonomyCheckpoints),
+        shouldFetchAutonomy ? listAutonomyBlockers() : Promise.resolve(autonomyBlockers),
+        shouldFetchAutonomy ? listOverrides() : Promise.resolve(autonomyOverrides),
+        shouldFetchAutonomy ? listPatterns() : Promise.resolve(autonomyPatterns),
+        shouldFetchAutonomy ? listEscalations() : Promise.resolve(autonomyEscalations),
+        shouldFetchAutonomy ? readRecoveryStrategies() : Promise.resolve(autonomyRecovery),
+        shouldFetchAutonomy ? readEscalationRules(currentProject) : Promise.resolve(autonomyRules),
+        shouldFetchAutonomy ? listAuditEvents() : Promise.resolve(autonomyAuditEvents),
+      ])
+
+      if (stateResult.status === 'fulfilled') {
+        const data = stateResult.value
+        setState(data.state)
+        setProgress(data.progress)
+        setTurnLog(data.turnLog)
+        setBlockers(data.blockers)
+        setLastUpdate(new Date())
+        setSecondsUntilRefresh(Math.floor(settings.refreshInterval / 1000))
+        didUpdateTimestamp = true
+        setError('')
+        setLoading(false)
+      } else {
+        const errorMessage = stateResult.reason instanceof Error ? stateResult.reason.message : String(stateResult.reason)
+        if (!hadData) {
+          setError(errorMessage)
+          setLoading(false)
+        }
+        if (/unauthorized|401/i.test(errorMessage)) {
+          toast.error('Gateway auth failed. Update your token in connection settings.', 5000)
+        } else {
+          toast.error(`State refresh failed: ${errorMessage}`, 4000)
+        }
+        hadFailure = true
+      }
+
+      if (sessionsResult.status === 'fulfilled') {
+        const mergedSessions = mergeSessionsWithPending(sessionsResult.value)
+        setSessions(mergedSessions)
+        updateCompactionHistory(mergedSessions)
+        if (!didUpdateTimestamp) {
+          setLastUpdate(new Date())
+          setSecondsUntilRefresh(Math.floor(settings.refreshInterval / 1000))
+          didUpdateTimestamp = true
+        }
+        if (gatewayStatus !== 'healthy') {
+          setGatewayStatus('healthy')
+          gatewayOfflineNotifiedRef.current = false
+        }
+      } else {
+        const errorMessage = sessionsResult.reason instanceof Error ? sessionsResult.reason.message : String(sessionsResult.reason)
+        if (/unauthorized|401/i.test(errorMessage)) {
+          toast.error('Gateway auth failed. Update your token in connection settings.', 5000)
+        } else {
+          toast.warning(`Session refresh failed: ${errorMessage}`, 4000)
+        }
+        if (/failed to fetch|networkerror/i.test(errorMessage)) {
+          setGatewayStatus('offline')
+          if (!gatewayOfflineNotifiedRef.current) {
+            toast.error('Gateway offline. Auto-refresh paused until it recovers.', 5000)
+            gatewayOfflineNotifiedRef.current = true
+          }
+        }
+        hadFailure = true
+      }
+
+      if (agentsResult.status === 'fulfilled') {
+        setAgents(agentsResult.value)
+      } else {
+        const errorMessage = agentsResult.reason instanceof Error ? agentsResult.reason.message : String(agentsResult.reason)
+        console.warn('Failed to fetch agents:', errorMessage)
+      }
+      setAgentsLoading(false)
+
+      const autonomyFailures: string[] = []
+      const checkpointsValue = checkpointsResult.status === 'fulfilled' ? checkpointsResult.value : []
+      const blockersValue = autonomyBlockersResult.status === 'fulfilled' ? autonomyBlockersResult.value : []
+      const overridesValue = overridesResult.status === 'fulfilled' ? overridesResult.value : []
+      const patternsValue = patternsResult.status === 'fulfilled' ? patternsResult.value : []
+      const escalationsValue = escalationsResult.status === 'fulfilled' ? escalationsResult.value : []
+      const recoveryValue = recoveryResult.status === 'fulfilled' ? (recoveryResult.value ?? []) : []
+      const rulesValue = rulesResult.status === 'fulfilled' ? rulesResult.value : null
+      const auditValue = auditResult.status === 'fulfilled' ? auditResult.value : []
+
+      if (checkpointsResult.status === 'fulfilled') {
+        setAutonomyCheckpoints(checkpointsValue)
+      } else {
+        autonomyFailures.push('checkpoints')
+      }
+
+      if (autonomyBlockersResult.status === 'fulfilled') {
+        setAutonomyBlockers(blockersValue)
+      } else {
+        autonomyFailures.push('blockers')
+      }
+
+      if (overridesResult.status === 'fulfilled') {
+        setAutonomyOverrides(overridesValue)
+      } else {
+        autonomyFailures.push('overrides')
+      }
+
+      if (patternsResult.status === 'fulfilled') {
+        setAutonomyPatterns(patternsValue)
+      } else {
+        autonomyFailures.push('patterns')
+      }
+
+      if (escalationsResult.status === 'fulfilled') {
+        setAutonomyEscalations(escalationsValue)
+      } else {
+        autonomyFailures.push('escalations')
+      }
+
+      if (recoveryResult.status === 'fulfilled') {
+        setAutonomyRecovery(recoveryValue)
+      } else {
+        autonomyFailures.push('recovery')
+      }
+
+      if (rulesResult.status === 'fulfilled') {
+        setAutonomyRules(rulesValue)
+      }
+
+      if (auditResult.status === 'fulfilled') {
+        setAutonomyAuditEvents(auditValue)
+      } else {
+        autonomyFailures.push('audit')
+      }
+
+      const canCache = (
+        shouldFetchAutonomy &&
+        checkpointsResult.status === 'fulfilled' &&
+        autonomyBlockersResult.status === 'fulfilled' &&
+        overridesResult.status === 'fulfilled' &&
+        patternsResult.status === 'fulfilled' &&
+        escalationsResult.status === 'fulfilled' &&
+        recoveryResult.status === 'fulfilled' &&
+        auditResult.status === 'fulfilled'
+      )
+
+      if (canCache) {
+        setAutonomyLastSync(new Date())
+        syncAutonomyCache({
+          checkpoints: checkpointsValue,
+          blockers: blockersValue,
+          overrides: overridesValue,
+          patterns: patternsValue,
+          escalations: escalationsValue,
+          recoveryStrategies: recoveryValue,
+          auditEvents: auditValue,
+        }).catch(() => {
+          // Cache sync failures are non-fatal
+        })
+      } else if (autonomyFailures.length < 3) {
+        setAutonomyLastSync(new Date())
+      } else if (!hadFailure) {
+        toast.warning('Autonomy refresh failed (workspace files unavailable)', 4000)
+      }
+
+      await refreshProjects()
+
+      if (hadFailure) {
+        setConsecutiveFailures(prev => {
+          const newCount = prev + 1
+          if (newCount >= 3) {
+            setConnectionHealth('disconnected')
+          } else {
+            setConnectionHealth('degraded')
+          }
+          return newCount
+        })
+      } else {
+        setConsecutiveFailures(0)
+        setConnectionHealth('healthy')
+      }
+
+    } catch (err) {
+      const errorMessage = (err as Error).message
+      if (!hadData) {
+        setError(errorMessage)
+      }
+      setLoading(false)
+      console.error('Failed to refresh:', err)
+
+      // Show error toast
+      toast.error(`Failed to refresh: ${errorMessage}`, 5000)
+
+      // Update connection health: increment failure count
+      setConsecutiveFailures(prev => {
+        const newCount = prev + 1
+        // Update health based on failure count
+        if (newCount >= 3) {
+          setConnectionHealth('disconnected')
+        } else if (newCount >= 1) {
+          setConnectionHealth('degraded')
+        }
+        return newCount
+      })
+
+      // Note: Auto-refresh continues even on error - next interval will retry
+    } finally {
+      setIsRefreshing(false)
+      setAutonomyLoading(false)
+    }
+  }, [
+    state,
+    tasks.length,
+    progress.length,
+    blockers.length,
+    turnLog.length,
+    sessions.length,
+    agents.length,
+    autonomyCheckpoints.length,
+    autonomyBlockers.length,
+    autonomyOverrides.length,
+    autonomyPatterns.length,
+    autonomyEscalations.length,
+    autonomyRecovery.length,
+    autonomyAuditEvents.length,
+    autonomyRules,
+    settings.refreshInterval,
+    toast,
+    gatewayStatus,
+    mergeSessionsWithPending,
+    updateCompactionHistory,
+    refreshProjects,
+    projects,
+    activeProjectId,
+  ])
+
+  // Session message handler
+  const handleSendMessage = useCallback((sessionKey: string) => {
+    setTargetSession(sessionKey)
+    setIsMessageComposerOpen(true)
+  }, [])
+
+  const handleViewHistory = useCallback((session: SessionInfo) => {
+    setHistorySession(session)
+    setIsHistoryOpen(true)
+  }, [])
+
+  const handleStopSession = useCallback(async (sessionKey: string) => {
+    const result = await sendToSession(sessionKey, 'stop')
+    if (result.ok) {
+      toast.success('Stop signal sent', 2000)
+    } else {
+      toast.error(result.error || 'Failed to stop session', 4000)
+    }
+  }, [toast])
+
+  const handleMessageSent = useCallback((sessionKey: string, message: string) => {
+    const nowIso = new Date().toISOString()
+    setSessions((prev) => {
+      let found = false
+      let optimisticSession: SessionInfo | null = null
+      const updated = prev.map((session) => {
+        if (session.sessionKey !== sessionKey) return session
+        found = true
+        optimisticSession = {
+          ...session,
+          updatedAt: nowIso,
+          lastMessage: { role: 'user', content: message },
+        }
+        return optimisticSession
+      })
+
+      if (!found) {
+        optimisticSession = {
+          sessionKey,
+          sessionId: sessionKey,
+          updatedAt: nowIso,
+          inputTokens: 0,
+          outputTokens: 0,
+          totalTokens: 0,
+          lastMessage: { role: 'user', content: message },
+        }
+        updated.push(optimisticSession)
+      }
+
+      if (optimisticSession) {
+        pendingSessionUpdatesRef.current[sessionKey] = optimisticSession
+      }
+
+      return updated
+    })
+
+    toast.success('Message sent successfully', 2000)
+  }, [toast])
+
+  // Keyboard shortcuts handler
+  const handleKeyboardAction = useCallback((action: KeyboardAction) => {
+    switch (action) {
+      case 'switchToTasks':
+        setActiveSection('tasks')
+        break
+      case 'switchToOps':
+        setActiveSection('sessions')
+        break
+      case 'switchToAutonomy':
+        setActiveSection('autonomy')
+        break
+      case 'refresh':
+        refresh({ force: true })
+        break
+      case 'toggleHelp':
+        setIsShortcutsHelpOpen(prev => !prev)
+        break
+      case 'focusSearch':
+        const searchInput = document.querySelector('input[type="text"]') as HTMLInputElement
+        if (searchInput) {
+          searchInput.focus()
+        }
+        break
+    }
+  }, [refresh])
+
+  // Enable keyboard shortcuts
+  useKeyboardShortcuts({
+    onAction: handleKeyboardAction,
+    enabled: !loading && !error // Only enable when dashboard is loaded
+  })
+
+  // Initial load
+  useEffect(() => {
+    if (initialRefreshRef.current) return
+    initialRefreshRef.current = true
+    refresh({ force: true })
+  }, [refresh])
+
+  // Gateway health check
+  useEffect(() => {
+    if (gatewayCheckedRef.current) return
+    gatewayCheckedRef.current = true
+
+    const runCheck = async () => {
+      const result = await testConnection()
+      if (!result.ok) {
+        setGatewayStatus('offline')
+        toast.warning('Gateway unavailable (sessions/cron disabled)', 5000)
+        return
+      }
+      setGatewayStatus('healthy')
+      gatewayOfflineNotifiedRef.current = false
+    }
+
+    runCheck().catch((err) => {
+      console.error('Gateway health check failed:', err)
+      setGatewayStatus('offline')
+    })
+  }, [toast])
+
+  // Service Worker registration and status tracking
+  useEffect(() => {
+    // Register service worker
+    registerServiceWorker()
+
+    // Subscribe to status changes
+    const unsubscribe = swManager.onStatusChange((status) => {
+      setSwStatus(status)
+
+      // Show toast notifications for important events
+      if (status.updateAvailable) {
+        toast.info('Update available! Refresh to update.', 0) // Persist until dismissed
+      }
+
+      if (status.offline && !swStatus.offline) {
+        toast.warning('You are offline. Cached data will be used.', 5000)
+      }
+
+      if (!status.offline && swStatus.offline) {
+        toast.success('Back online!', 3000)
+      }
+
+      if (status.error) {
+        console.error('[App] Service worker error:', status.error)
+      }
+    })
+
+    return () => {
+      unsubscribe()
+    }
+  }, [toast])
+
+  // Apply theme to document root
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', settings.theme)
+  }, [settings.theme])
+
+  // Persist active section + sidebar state to localStorage
+  useEffect(() => {
+    try {
+      localStorage.setItem(ACTIVE_VIEW_KEY, activeSection)
+    } catch (err) {
+      console.error('Failed to save active section to localStorage:', err)
+    }
+  }, [activeSection])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed))
+    } catch (err) {
+      console.error('Failed to save sidebar state:', err)
+    }
+  }, [sidebarCollapsed])
+
+  // Auto-refresh polling (configurable interval)
+  useEffect(() => {
+    // Skip if refresh disabled or gateway is offline
+    if (settings.refreshInterval === 0 || gatewayStatus === 'offline') return
+
+    const interval = setInterval(() => {
+      refresh()
+    }, settings.refreshInterval)
+
+    return () => clearInterval(interval)
+  }, [refresh, settings.refreshInterval, gatewayStatus])
+
+  // Session history polling for activity feed + monitor
+  useEffect(() => {
+    if (sessionHistoryPollRef.current) {
+      clearInterval(sessionHistoryPollRef.current)
+      sessionHistoryPollRef.current = null
+    }
+    if (gatewayStatus === 'offline') {
+      return
+    }
+    if (sessions.length === 0) {
+      setSessionEvents([])
+      return
+    }
+    const pollInterval = Math.max(5000, settings.refreshInterval)
+    let cancelled = false
+
+    const poll = async () => {
+      const activeSessions = [...sessions]
+        .sort((a, b) => {
+          const aTime = a.updatedAt ? new Date(a.updatedAt).getTime() : 0
+          const bTime = b.updatedAt ? new Date(b.updatedAt).getTime() : 0
+          return bTime - aTime
+        })
+        .slice(0, 6)
+
+      try {
+        const histories = await Promise.all(
+          activeSessions.map((session) => getSessionHistory(session.sessionKey, 20))
+        )
+        if (cancelled) return
+        const events: SessionEvent[] = []
+        activeSessions.forEach((session, idx) => {
+          histories[idx].forEach((message) => {
+            events.push({
+              sessionKey: session.sessionKey,
+              role: message.role,
+              content: message.content,
+              timestamp: message.timestamp || session.updatedAt,
+            })
+          })
+        })
+        events.sort((a, b) => {
+          const aTime = a.timestamp ? new Date(a.timestamp).getTime() : 0
+          const bTime = b.timestamp ? new Date(b.timestamp).getTime() : 0
+          return bTime - aTime
+        })
+        setSessionEvents(events.slice(0, 200))
+      } catch (error) {
+        console.warn('Session history poll failed:', error)
+      }
+    }
+
+    poll()
+    if (sessionHistoryPollRef.current) {
+      clearInterval(sessionHistoryPollRef.current)
+    }
+    sessionHistoryPollRef.current = window.setInterval(poll, pollInterval)
+
+    return () => {
+      cancelled = true
+      if (sessionHistoryPollRef.current) {
+        clearInterval(sessionHistoryPollRef.current)
+      }
+    }
+  }, [sessions, settings.refreshInterval, gatewayStatus])
+
+  // Countdown timer (updates every second)
+  useEffect(() => {
+    // Skip if refresh disabled or gateway is offline
+    if (settings.refreshInterval === 0 || gatewayStatus === 'offline') return
+
+    const countdown = setInterval(() => {
+      setSecondsUntilRefresh(prev => {
+        const intervalSeconds = Math.floor(settings.refreshInterval / 1000)
+        if (prev <= 1) return intervalSeconds
+        return prev - 1
+      })
+    }, 1000)
+
+    return () => clearInterval(countdown)
+  }, [settings.refreshInterval, gatewayStatus])
+
+  // Auto-dispatch loop (project autonomy)
+  useEffect(() => {
+    if (!activeProject?.autonomy?.enabled) return
+    const interval = activeProject.autonomy.dispatchIntervalMs ?? 60000
+    const maxConcurrent = activeProject.autonomy.maxConcurrentSessions ?? 2
+
+    const tick = async () => {
+      if (autoDispatchLockRef.current) return
+      autoDispatchLockRef.current = true
+      try {
+        const readyTasks = tasks
+          .filter((task) => task.projectId === activeProject.id && task.status === 'ready')
+          .sort((a, b) => {
+            const priority = (a.priority ?? 0) - (b.priority ?? 0)
+            if (priority !== 0) return priority
+            const aTime = a.createdAt ? new Date(a.createdAt).getTime() : 0
+            const bTime = b.createdAt ? new Date(b.createdAt).getTime() : 0
+            return aTime - bTime
+          })
+
+        if (readyTasks.length === 0) return
+
+        const inProgressCount = tasks.filter(
+          (task) => task.projectId === activeProject.id && task.status === 'in-progress'
+        ).length
+
+        if (inProgressCount >= maxConcurrent) return
+
+        const next = readyTasks[0]
+        const role = next.assignedRole || activeProject.currentRole || projectRoles[0]?.name || 'implementer'
+        const prompt = projectPrompts.find((entry) =>
+          [entry.role, entry.key, entry.label].filter(Boolean).some((value) =>
+            String(value).toLowerCase() === String(role).toLowerCase()
+          )
+        )
+        const agentMatch = next.assignedAgent
+          ? agents.find((agent) => agent.id === next.assignedAgent)
+          : agents.find((agent) =>
+              [agent.id, agent.name, agent.identity?.name].filter(Boolean).some((value) =>
+                String(value).toLowerCase() === String(role).toLowerCase()
+              )
+            )
+
+        const result = await spawnAgent(next, {
+          role,
+          model: prompt?.model,
+          prompt: prompt?.prompt,
+          agentId: agentMatch?.id,
+          project: activeProject,
+        })
+
+        if (result.ok) {
+          const checkpoint: Checkpoint = {
+            taskId: next.id,
+            sessionKey: result.sessionKey || next.sessionKey || 'pending',
+            status: 'in_progress',
+            stepsCompleted: [],
+            currentStep: {
+              step: 1,
+              description: 'Task dispatched (autonomy)',
+              startedAt: new Date().toISOString(),
+            },
+            metadata: {
+              createdAt: new Date().toISOString(),
+              lastUpdated: new Date().toISOString(),
+              totalSteps: 1,
+              phase: next.phase || activeProject.currentPhase || 'foundation',
+              complexity: next.complexity || 'M',
+              agentRole: role,
+              model: prompt?.model,
+            },
+            confidence: typeof next.confidence === 'number' ? next.confidence : 0.5,
+            riskLevel: 'low',
+          }
+          writeCheckpoint(checkpoint).then((ok) => {
+            if (ok) {
+              setAutonomyCheckpoints((prev) => {
+                const nextList = prev.filter((entry) => entry.taskId !== next.id)
+                nextList.unshift(checkpoint)
+                return nextList
+              })
+            }
+          })
+          const updated = await updateTask(next.id, {
+            status: 'in-progress',
+            assignedRole: role,
+            assignedAgent: agentMatch?.id,
+            sessionKey: result.sessionKey ?? next.sessionKey,
+          })
+          if (updated) {
+            setTasks((prev) => prev.map((task) => (task.id === next.id ? updated : task)))
+          }
+        }
+      } catch (error) {
+        console.warn('Auto-dispatch failed:', error)
+      } finally {
+        autoDispatchLockRef.current = false
+      }
+    }
+
+    tick()
+    const timer = window.setInterval(tick, interval)
+    return () => clearInterval(timer)
+  }, [activeProject, agents, projectPrompts, projectRoles, tasks])
+
+  // Daily standup summary (local scheduler)
+  useEffect(() => {
+    if (!activeProject?.autonomy?.standupEnabled) return
+    const interval = activeProject.autonomy.standupIntervalMs ?? 24 * 60 * 60 * 1000
+
+    const sendStandup = async () => {
+      const now = Date.now()
+      if (now - lastStandupSentRef.current < interval * 0.9) return
+      lastStandupSentRef.current = now
+
+      const projectTasks = tasks.filter((task) => task.projectId === activeProject.id)
+      const counts = projectTasks.reduce<Record<string, number>>((acc, task) => {
+        acc[task.status] = (acc[task.status] || 0) + 1
+        return acc
+      }, {})
+      const topReady = projectTasks
+        .filter((task) => task.status === 'ready')
+        .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
+        .slice(0, 5)
+
+      const message = [
+        `Daily Standup — ${activeProject.name}`,
+        `Date: ${new Date().toLocaleString()}`,
+        '',
+        'Status counts:',
+        ...Object.entries(counts).map(([status, count]) => `- ${status}: ${count}`),
+        '',
+        'Top ready tasks:',
+        ...(topReady.length
+          ? topReady.map((task) => `- ${task.title} (#${task.id})`)
+          : ['- None']),
+      ].join('\n')
+
+      const sessionKey = sessions[0]?.sessionKey || 'agent:main:main'
+      await sendToSession(sessionKey, message)
+    }
+
+    const timer = window.setInterval(sendStandup, interval)
+    return () => clearInterval(timer)
+  }, [activeProject, sessions, tasks])
+
+  // Autonomy checks: confidence + stale escalation
+  useEffect(() => {
+    if (!activeProject) return
+    const confidenceThreshold = autonomyRules?.thresholds?.confidenceBelow ?? 0.6
+    const staleSeconds = autonomyRules?.thresholds?.timeSpentSec ?? 1800
+
+    const now = Date.now()
+
+    tasks.forEach((task) => {
+      if (task.projectId !== activeProject.id) return
+
+      if (
+        task.status === 'in-progress' &&
+        task.updatedAt &&
+        now - new Date(task.updatedAt).getTime() > staleSeconds * 1000
+      ) {
+        const alreadyEscalated = autonomyEscalations.some(
+          (event) => event.taskId === task.id && event.status !== 'resolved'
+        )
+        if (!alreadyEscalated) {
+          createEscalation({
+            taskId: task.id,
+            severity: 'medium',
+            reason: 'Task stalled without updates',
+            summary: `Task "${task.title}" has been in progress for over ${Math.round(staleSeconds / 60)} minutes.`,
+          }).then((event) => {
+            if (event) {
+              setAutonomyEscalations((prev) => [event, ...prev])
+            }
+          })
+        }
+      }
+
+      if (typeof task.confidence === 'number' && task.confidence < confidenceThreshold) {
+        const hasBlocker = autonomyBlockers.some((blocker) => blocker.taskId === task.id)
+        if (!hasBlocker) {
+          createBlocker({
+            title: `Low confidence result (${task.confidence.toFixed(2)})`,
+            description: task.result?.summary || 'Task reported low confidence',
+            severity: 'medium',
+            taskId: task.id,
+          }).then((blocker) => {
+            if (blocker) {
+              setAutonomyBlockers((prev) => [blocker, ...prev])
+            }
+          })
+        }
+      }
+
+      if (
+        task.status === 'in-progress' &&
+        typeof task.confidence === 'number' &&
+        task.confidence >= confidenceThreshold &&
+        task.result?.summary
+      ) {
+        updateTask(task.id, { status: 'review' }).then((updated) => {
+          if (updated) {
+            setTasks((prev) => prev.map((item) => (item.id === task.id ? updated : item)))
+          }
+        })
+      }
+    })
+  }, [activeProject, autonomyBlockers, autonomyEscalations, autonomyRules, tasks])
+
+  // Handle Escape key to close help modal
+  useEffect(() => {
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isHelpOpen) {
+        setIsHelpOpen(false)
+      }
+    }
+
+    window.addEventListener('keydown', handleEscape)
+    return () => window.removeEventListener('keydown', handleEscape)
+  }, [isHelpOpen])
+
+  // Blocker alert: Play sound and show notification when new blockers appear
+  useEffect(() => {
+    // Skip on initial load (previousBlockerCount is 0)
+    if (previousBlockerCount === 0 && blockers.length > 0) {
+      setPreviousBlockerCount(blockers.length)
+      return
+    }
+
+    // Detect when blocker count increases (new blocker appeared)
+    if (blockers.length > previousBlockerCount) {
+      // Play sound if enabled
+      if (settings.soundEnabled) {
+        playBlockerAlertSound()
+      }
+
+      // Show browser notification if enabled, permission granted, and tab is hidden
+      if (settings.notificationsEnabled && 'Notification' in window && Notification.permission === 'granted') {
+        // Only show notification if tab is hidden (avoid spam when dashboard is visible)
+        const shouldNotify = document.hidden || !document.hasFocus()
+
+        if (shouldNotify) {
+          const notification = new Notification('⚠️ Agent Blocked', {
+            body: `${blockers.length} blocker${blockers.length === 1 ? '' : 's'} need human input`,
+            icon: '/favicon.ico',
+            tag: 'agent-blocker', // Replace existing notification
+            requireInteraction: true,
+            silent: false // Allow sound
+          })
+
+          // Focus dashboard window when notification is clicked
+          notification.onclick = () => {
+            window.focus()
+            notification.close()
+            // Scroll to blocker notification banner
+            const blockerBanner = document.querySelector('[aria-label*="blocker"]')
+            if (blockerBanner) {
+              blockerBanner.scrollIntoView({ behavior: 'smooth', block: 'center' })
+            }
+          }
+        }
+      }
+
+      // Flash tab title to draw attention (always, even if tab is visible)
+      flashTabTitle()
+    }
+
+    setPreviousBlockerCount(blockers.length)
+  }, [blockers.length, previousBlockerCount, settings.soundEnabled, settings.notificationsEnabled])
+
+  // Sound generator for blocker alerts (Web Audio API)
+  const playBlockerAlertSound = () => {
+    try {
+      const audioContext = new (window.AudioContext || (window as any).webkitAudioContext)()
+
+      // Create three-tone alert (urgent but not annoying)
+      const times = [0, 0.15, 0.3]
+      const frequencies = [800, 1000, 800]
+
+      times.forEach((time, idx) => {
+        const oscillator = audioContext.createOscillator()
+        const gainNode = audioContext.createGain()
+
+        oscillator.connect(gainNode)
+        gainNode.connect(audioContext.destination)
+
+        oscillator.frequency.value = frequencies[idx]
+        oscillator.type = 'sine'
+
+        gainNode.gain.setValueAtTime(0, audioContext.currentTime + time)
+        gainNode.gain.linearRampToValueAtTime(0.3, audioContext.currentTime + time + 0.01)
+        gainNode.gain.linearRampToValueAtTime(0, audioContext.currentTime + time + 0.1)
+
+        oscillator.start(audioContext.currentTime + time)
+        oscillator.stop(audioContext.currentTime + time + 0.1)
+      })
+    } catch (err) {
+      console.warn('Failed to play blocker alert sound:', err)
+    }
+  }
+
+  // Flash tab title to draw attention to blockers
+  const flashTabTitle = () => {
+    const originalTitle = document.title
+    const alertTitle = '⚠️ BLOCKER - Agent Orchestrator'
+    let flashCount = 0
+    const maxFlashes = 6 // Flash 3 times (on/off)
+
+    const flashInterval = setInterval(() => {
+      document.title = flashCount % 2 === 0 ? alertTitle : originalTitle
+      flashCount++
+
+      if (flashCount >= maxFlashes) {
+        clearInterval(flashInterval)
+        document.title = originalTitle
+      }
+    }, 800) // Flash every 800ms
+
+    // Stop flashing when tab gains focus
+    const handleFocus = () => {
+      clearInterval(flashInterval)
+      document.title = originalTitle
+      window.removeEventListener('focus', handleFocus)
+    }
+    window.addEventListener('focus', handleFocus)
+  }
+
+  // Request notification permission on first load
+  useEffect(() => {
+    if ('Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission()
+    }
+  }, [])
+
+  // Command Palette keyboard shortcut (Cmd+K / Ctrl+K)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+        e.preventDefault()
+        setIsCommandPaletteOpen(prev => !prev)
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  // Global Search keyboard shortcut (Cmd+Shift+F / Ctrl+Shift+F)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key === 'f') {
+        e.preventDefault()
+        setIsGlobalSearchOpen(prev => !prev)
+      }
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [])
+
+  // Command palette handlers
+  const handleCommandNavigate = useCallback((target: string) => {
+    const [type] = target.split(':')
+
+    switch (type) {
+      case 'task':
+        setActiveSection('tasks')
+        break
+      case 'activity':
+      case 'turn':
+        setActiveSection('sessions')
+        break
+    }
+  }, [])
+
+  const handleCommandAction = useCallback((action: string) => {
+    switch (action) {
+      case 'refresh':
+        refresh({ force: true })
+        break
+      case 'theme':
+        setSettings(prev => ({
+          ...prev,
+          theme: prev.theme === 'dark' ? 'light' : 'dark'
+        }))
+        break
+    }
+  }, [refresh])
+
+  return (
+    <ErrorBoundary>
+      <div className="h-screen flex flex-col" style={{ backgroundColor: 'var(--bg-primary)', color: 'var(--text-primary)' }}>
+        {/* Skip to content link for screen readers */}
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-50 focus:px-4 focus:py-2 focus:bg-cyan-600 focus:text-white focus:rounded-lg focus:shadow-lg"
+        >
+          Skip to main content
+        </a>
+
+        {/* Header */}
+        <DashboardHeader
+          connectionHealth={connectionHealth}
+          consecutiveFailures={consecutiveFailures}
+          lastUpdate={lastUpdate}
+          gatewayStatus={gatewayStatus}
+          secondsUntilRefresh={secondsUntilRefresh}
+          isRefreshing={isRefreshing}
+          refreshInterval={settings.refreshInterval}
+          onRefresh={() => refresh({ force: true })}
+          onOpenSettings={() => setIsSettingsOpen(true)}
+          onOpenSearch={() => setIsGlobalSearchOpen(true)}
+          onOpenHelp={() => setIsHelpOpen(true)}
+          onToggleSidebar={() => setMobileNavOpen(prev => !prev)}
+        />
+
+        {/* Main layout: Sidebar + Content */}
+        <div className="flex flex-1 overflow-hidden">
+          {/* Desktop sidebar navigation */}
+          <Sidebar
+            activeSection={activeSection}
+            onNavigate={setActiveSection}
+            collapsed={sidebarCollapsed}
+            onToggle={() => setSidebarCollapsed(prev => !prev)}
+            badges={{
+              tasks: reviewTaskCount || undefined,
+              sessions: activeSessions.length || undefined,
+              blockers: blockers.length || undefined,
+              review: reviewTaskCount || undefined,
+            }}
+          />
+
+          {/* Mobile sidebar overlay */}
+          {mobileNavOpen && (
+            <div className="md:hidden fixed inset-0 z-40">
+              <div className="absolute inset-0 bg-black/50" onClick={() => setMobileNavOpen(false)} />
+              <div className="absolute left-0 top-0 bottom-0 w-64 bg-gray-900 border-r border-gray-800 shadow-2xl">
+                <div className="p-4 border-b border-gray-800 flex items-center justify-between">
+                  <span className="font-semibold text-white">Navigation</span>
+                  <button onClick={() => setMobileNavOpen(false)} className="p-1 text-gray-400 hover:text-white">
+                    <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                  </button>
+                </div>
+                <Sidebar
+                  activeSection={activeSection}
+                  onNavigate={(section) => {
+                    setActiveSection(section)
+                    setMobileNavOpen(false)
+                  }}
+                  collapsed={false}
+                  onToggle={() => {}}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Main content area */}
+          <main
+            id="main-content"
+            className="flex-1 overflow-y-auto pb-20 md:pb-0"
+            role="main"
+          >
+            <div className="max-w-[1800px] mx-auto px-4 md:px-8 lg:px-10 xl:px-12 py-6 md:py-8">
+              {/* Loading State */}
+              {loading && (
+                <div className="flex flex-col items-center justify-center py-32">
+                  <div className="relative w-16 h-16 mb-6">
+                    <div className="absolute top-0 left-0 w-full h-full border-4 border-cyan-400/20 rounded-full"></div>
+                    <div className="absolute top-0 left-0 w-full h-full border-4 border-transparent border-t-cyan-400 rounded-full animate-spin"></div>
+                  </div>
+                  <div className="text-gray-300 text-lg font-medium">
+                    {gatewayStatus === 'offline' ? 'Gateway offline' : 'Loading dashboard...'}
+                  </div>
+                  <div className="text-gray-500 text-sm mt-2">
+                    Fetching workspace state and active sessions
+                  </div>
+                </div>
+              )}
+
+              {/* Error State */}
+              {error && !loading && (
+                <div className="max-w-2xl mx-auto py-16">
+                  <div className="bg-red-500/5 border border-red-500/20 rounded-xl p-8">
+                    <div className="flex items-start gap-4">
+                      <div className="flex-shrink-0 w-12 h-12 bg-red-500/10 rounded-full flex items-center justify-center">
+                        <svg className="w-6 h-6 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-2.5L13.732 4c-.77-.833-1.964-.833-2.732 0L4.082 16.5c-.77.833.192 2.5 1.732 2.5z" />
+                        </svg>
+                      </div>
+                      <div className="flex-1">
+                        <h2 className="text-red-400 font-bold text-lg mb-2">Failed to Load Dashboard</h2>
+                        <p className="text-gray-400 mb-6">{error}</p>
+
+                        <button
+                          onClick={() => {
+                            setError('');
+                            setLoading(true);
+                            refresh({ force: true });
+                          }}
+                          disabled={isRefreshing}
+                          className="px-5 py-2.5 bg-red-500/20 hover:bg-red-500/30 text-red-300 rounded-lg transition-colors flex items-center gap-2 border border-red-500/20"
+                        >
+                          <svg className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                          </svg>
+                          Retry
+                        </button>
+
+                        <div className="mt-6 bg-gray-800/50 rounded-lg p-4 text-sm text-gray-400">
+                          <p className="font-medium text-gray-300 mb-2">Common fixes:</p>
+                          <ul className="space-y-1.5 text-gray-500">
+                            <li>• Confirm the Gateway is running and reachable</li>
+                            <li>• Verify the auth token is valid</li>
+                            <li>• Ensure workspace path is configured correctly</li>
+                            <li>• Retry once the Gateway is back online</li>
+                          </ul>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Page Content */}
+              {!loading && !error && (
+                <>
+                  {activeSection === 'overview' && (
+                    <OverviewPage
+                      tasks={tasks}
+                      sessions={sessions}
+                      agents={agents}
+                      blockers={blockers}
+                      escalations={autonomyEscalations}
+                      gatewayStatus={gatewayStatus}
+                      onNavigate={setActiveSection}
+                    />
+                  )}
+
+                  {activeSection === 'tasks' && (
+                    <ProfiledComponent id="TasksPage" enabled={settings.performanceMonitoring ?? false}>
+                      <TasksPage
+                        tasks={tasks}
+                        projects={projects}
+                        activeProjectId={activeProjectId}
+                        activeProject={activeProject}
+                        phases={projectPhases}
+                        roles={projectRoles}
+                        prompts={projectPrompts}
+                        agents={agents}
+                        projectLoading={projectLoading}
+                        virtualScrolling={settings.virtualScrolling}
+                        onSelectProject={handleProjectSelect}
+                        onCreateProject={handleCreateProject}
+                        onEditProject={() => setActiveSection('config')}
+                        onCreateTask={handleCreateTask}
+                        onUpdateTask={handleUpdateTask}
+                        onDeleteTask={handleDeleteTask}
+                        onAddNote={handleAddNote}
+                        onCreateBlocker={handleCreateBlocker}
+                        onDispatchTask={handleDispatchTask}
+                        onApproveTask={handleApproveTask}
+                        onRequestChanges={handleRequestChanges}
+                      />
+                    </ProfiledComponent>
+                  )}
+
+                  {activeSection === 'sessions' && (
+                    <ProfiledComponent id="SessionsPage" enabled={settings.performanceMonitoring ?? false}>
+                      <SessionsPage
+                        sessions={sessions}
+                        sessionEvents={sessionEvents}
+                        turnLog={turnLog}
+                        selectedSessionKey={selectedSessionKey}
+                        virtualScrolling={settings.virtualScrolling}
+                        onSelectSession={setSelectedSessionKey}
+                        onSendMessage={handleSendMessage}
+                        onViewHistory={handleViewHistory}
+                        onStopSession={handleStopSession}
+                        compactionHistory={compactionHistory}
+                        isRefreshing={isRefreshing}
+                      />
+                    </ProfiledComponent>
+                  )}
+
+                  {activeSection === 'autonomy' && (
+                    <div className="space-y-6">
+                      <div>
+                        <h1 className="text-2xl font-bold text-white">Autonomy</h1>
+                        <p className="text-sm text-gray-400 mt-1">Agent autonomy, checkpoints, escalations, and patterns</p>
+                      </div>
+                      <Suspense fallback={<LazyLoadingFallback />}>
+                        <ProfiledComponent id="AutonomyDashboard" enabled={settings.performanceMonitoring ?? false}>
+                          <AutonomyDashboard
+                            checkpoints={autonomyCheckpoints}
+                            blockers={autonomyBlockers}
+                            overrides={autonomyOverrides}
+                            patterns={autonomyPatterns}
+                            escalations={autonomyEscalations}
+                            recoveryStrategies={autonomyRecovery}
+                            escalationRules={autonomyRules}
+                            auditEvents={autonomyAuditEvents}
+                            virtualScrolling={settings.virtualScrolling}
+                            onWriteOverride={handleOverrideWrite}
+                            lastSync={autonomyLastSync}
+                            loading={autonomyLoading}
+                          />
+                        </ProfiledComponent>
+                      </Suspense>
+                    </div>
+                  )}
+
+                  {activeSection === 'config' && (
+                    <ConfigPage
+                      activeProject={activeProject}
+                      phases={projectPhases}
+                      roles={projectRoles}
+                      prompts={projectPrompts}
+                      agents={agents}
+                      agentsLoading={agentsLoading}
+                      sessions={sessions}
+                      onSavePhases={handleSavePhases}
+                      onSaveRoles={handleSaveRoles}
+                      onSavePrompts={handleSavePrompts}
+                      onUpdateProject={handleUpdateProject}
+                      onViewHistory={handleViewHistory}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+          </main>
+        </div>
+
+        {/* Modals */}
+        {isHelpOpen && (
+          <Suspense fallback={null}>
+            <HelpModal isOpen={isHelpOpen} onClose={() => setIsHelpOpen(false)} />
+          </Suspense>
+        )}
+
+        {isShortcutsHelpOpen && (
+          <Suspense fallback={null}>
+            <KeyboardShortcutsHelp
+              isOpen={isShortcutsHelpOpen}
+              onClose={() => setIsShortcutsHelpOpen(false)}
+            />
+          </Suspense>
+        )}
+
+        {isSettingsOpen && (
+          <Suspense fallback={null}>
+            <SettingsPanel
+              isOpen={isSettingsOpen}
+              onClose={() => setIsSettingsOpen(false)}
+              onSettingsChange={handleSettingsChange}
+              testAlert={testAlert}
+              isAudioSupported={isAudioSupported}
+            />
+          </Suspense>
+        )}
+
+        {isCommandPaletteOpen && (
+          <Suspense fallback={null}>
+            <CommandPalette
+              isOpen={isCommandPaletteOpen}
+              onClose={() => setIsCommandPaletteOpen(false)}
+              tasks={tasks}
+              progress={progress}
+              turnLog={turnLog}
+              onNavigate={handleCommandNavigate}
+              onAction={handleCommandAction}
+            />
+          </Suspense>
+        )}
+
+        {isGlobalSearchOpen && (
+          <Suspense fallback={null}>
+            <GlobalSearch
+              isOpen={isGlobalSearchOpen}
+              onClose={() => setIsGlobalSearchOpen(false)}
+              tasks={tasks}
+              progress={progress}
+              turnLog={turnLog}
+              blockers={blockers}
+            />
+          </Suspense>
+        )}
+
+        {/* Gateway Message Composer */}
+        <MessageComposer
+          isOpen={isMessageComposerOpen}
+          onClose={() => setIsMessageComposerOpen(false)}
+          sessions={sessions}
+          targetSession={targetSession}
+          onMessageSent={handleMessageSent}
+        />
+
+        <EscalationNotifications
+          escalations={autonomyEscalations}
+          dismissed={dismissedEscalations}
+          onDismiss={handleDismissEscalation}
+          onOpenAutonomy={() => setActiveSection('autonomy')}
+        />
+
+        <SessionHistoryModal
+          isOpen={isHistoryOpen}
+          session={historySession}
+          onClose={() => {
+            setIsHistoryOpen(false)
+            setHistorySession(null)
+          }}
+        />
+
+        {/* Mobile Bottom Navigation */}
+        <MobileNav
+          activeSection={activeSection}
+          onNavigate={setActiveSection}
+          blockerCount={blockers.length}
+          reviewCount={reviewTaskCount}
+        />
+
+        {/* Toast Notifications */}
+        <ToastContainer toasts={toast.toasts} onDismiss={toast.dismissToast} />
+
+        {/* Quick Actions Floating Button */}
+        {!loading && !error && (
+          <Suspense fallback={null}>
+            <QuickActions
+              onRefresh={refresh}
+              onCreateTask={handleCreateTask}
+              onCreateBlocker={handleCreateBlocker}
+              projectId={activeProjectId}
+              phases={projectPhases}
+              roles={projectRoles}
+              agents={agents}
+            />
+          </Suspense>
+        )}
+
+        {/* Performance Monitor */}
+        <PerformanceMonitor enabled={settings.performanceMonitoring ?? false} />
+      </div>
+    </ErrorBoundary>
+  )
+}
+
+export default App

@@ -1,0 +1,21 @@
+{
+  "id": "my-project",
+  "name": "My Project",
+  "description": "A sample project for agent orchestration",
+  "workspacePath": "~/projects/my-project",
+  "objective": "Build a feature-complete application with autonomous agent collaboration",
+  "currentPhase": "foundation",
+  "currentRole": "planner",
+  "defaultPhase": "foundation",
+  "defaultRole": "planner",
+  "phasesPath": "phases/phases.json",
+  "rolesPath": "roles/roles.json",
+  "specialistPromptsPath": "prompts/specialists.json",
+  "autonomy": {
+    "enabled": true,
+    "dispatchIntervalMs": 300000,
+    "maxConcurrentSessions": 2
+  },
+  "createdAt": "2026-02-04T00:00:00.000Z",
+  "updatedAt": "2026-02-04T00:00:00.000Z"
+}

@@ -1,0 +1,273 @@
+@import "tailwindcss";
+
+/* Theme customization variables - set dynamically by useTheme hook */
+:root {
+  --color-primary: #06b6d4; /* Default cyan primary */
+  --color-secondary: #0e7490; /* Default cyan secondary */
+}
+
+/* Utility classes using theme variables */
+@layer utilities {
+  .bg-accent-primary {
+    background-color: var(--color-primary);
+  }
+  .bg-accent-secondary {
+    background-color: var(--color-secondary);
+  }
+  .text-accent-primary {
+    color: var(--color-primary);
+  }
+  .text-accent-secondary {
+    color: var(--color-secondary);
+  }
+  .border-accent-primary {
+    border-color: var(--color-primary);
+  }
+  .border-accent-secondary {
+    border-color: var(--color-secondary);
+  }
+  .ring-accent-primary {
+    --tw-ring-color: var(--color-primary);
+  }
+  .hover\:bg-accent-primary:hover {
+    background-color: var(--color-primary);
+  }
+  .hover\:bg-accent-secondary:hover {
+    background-color: var(--color-secondary);
+  }
+  .hover\:text-accent-primary:hover {
+    color: var(--color-primary);
+  }
+  .focus\:ring-accent-primary:focus {
+    --tw-ring-color: var(--color-primary);
+  }
+  .focus\:border-accent-primary:focus {
+    border-color: var(--color-primary);
+  }
+}
+
+/* CSS Custom Properties for Theme System */
+:root[data-theme="dark"] {
+  /* Background colors — slightly warmer, deeper tones */
+  --bg-primary: #0f1117; /* deeper than gray-900 */
+  --bg-secondary: #1a1d27; /* slightly warm gray-800 */
+  --bg-tertiary: #282c3a; /* gray-700 equivalent */
+  --bg-hover: #363b4d; /* gray-600 equivalent */
+  
+  /* Text colors — improved contrast */
+  --text-primary: #f0f2f5; /* softer than pure white */
+  --text-secondary: #a0a8b8; /* better contrast than gray-400 */
+  --text-tertiary: #6b7486; /* readable gray-500 */
+  
+  /* Border colors */
+  --border-primary: #242836; /* subtle but visible */
+  --border-secondary: #363b4d;
+  
+  /* Accent colors */
+  --accent-primary: #22d3ee; /* cyan-400 */
+  --accent-secondary: #06b6d4; /* cyan-500 */
+  --accent-hover: #0891b2; /* cyan-600 */
+  
+  /* Status colors remain consistent across themes */
+  --status-success: #10b981; /* green-500 */
+  --status-warning: #f59e0b; /* yellow-500 */
+  --status-error: #ef4444; /* red-500 */
+  --status-info: #3b82f6; /* blue-500 */
+}
+
+:root[data-theme="light"] {
+  /* Background colors */
+  --bg-primary: #ffffff;
+  --bg-secondary: #f9fafb; /* gray-50 */
+  --bg-tertiary: #f3f4f6; /* gray-100 */
+  --bg-hover: #e5e7eb; /* gray-200 */
+  
+  /* Text colors */
+  --text-primary: #111827; /* gray-900 */
+  --text-secondary: #4b5563; /* gray-600 */
+  --text-tertiary: #6b7280; /* gray-500 */
+  
+  /* Border colors */
+  --border-primary: #e5e7eb; /* gray-200 */
+  --border-secondary: #d1d5db; /* gray-300 */
+  
+  /* Accent colors */
+  --accent-primary: #0891b2; /* cyan-600 */
+  --accent-secondary: #06b6d4; /* cyan-500 */
+  --accent-hover: #0e7490; /* cyan-700 */
+  
+  /* Status colors remain consistent */
+  --status-success: #10b981;
+  --status-warning: #f59e0b;
+  --status-error: #ef4444;
+  --status-info: #3b82f6;
+}
+
+body {
+  margin: 0;
+  font-family: Inter, system-ui, Avenir, Helvetica, Arial, sans-serif;
+  background-color: var(--bg-primary);
+  color: var(--text-primary);
+  transition: background-color 0.2s ease, color 0.2s ease;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  line-height: 1.6;
+}
+
+#root {
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* Screen reader only utility class */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+.sr-only:focus,
+.sr-only:active {
+  position: static;
+  width: auto;
+  height: auto;
+  padding: inherit;
+  margin: inherit;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+}
+
+/* Enhanced focus visible styles for keyboard navigation */
+*:focus-visible {
+  outline: 2px solid #22d3ee; /* cyan-400 */
+  outline-offset: 2px;
+}
+
+/* Smooth scroll for skip links */
+html {
+  scroll-behavior: smooth;
+}
+
+/* Custom animations for blocker alerts */
+@keyframes pulse-slow {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.85;
+    transform: scale(1.02);
+  }
+}
+
+.animate-pulse-slow {
+  animation: pulse-slow 2s ease-in-out infinite;
+}
+
+/* Mobile optimizations */
+.touch-manipulation {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Safe area support for notched devices */
+.safe-area-bottom {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* Prevent text selection on touch devices for interactive elements */
+button, a, [role="button"], [role="tab"] {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Toast notification animations */
+@keyframes slide-in {
+  from {
+    transform: translateX(100%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.animate-slide-in {
+  animation: slide-in 0.3s ease-out;
+}
+
+/* Collapsible panel slide down animation */
+@keyframes slide-down {
+  from {
+    opacity: 0;
+    max-height: 0;
+    overflow: hidden;
+  }
+  to {
+    opacity: 1;
+    max-height: 5000px;
+    overflow: visible;
+  }
+}
+
+.animate-slideDown {
+  animation: slide-down 0.3s ease-out;
+}
+
+/* Fade in animation for page transitions */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fadeIn {
+  animation: fade-in 0.2s ease-out;
+}
+
+/* Custom scrollbar for the main content area */
+main::-webkit-scrollbar {
+  width: 6px;
+}
+
+main::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+main::-webkit-scrollbar-thumb {
+  background-color: rgba(128, 128, 128, 0.2);
+  border-radius: 3px;
+}
+
+main::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(128, 128, 128, 0.4);
+}
+
+/* Sidebar scrollbar */
+aside::-webkit-scrollbar {
+  width: 4px;
+}
+
+aside::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+aside::-webkit-scrollbar-thumb {
+  background-color: rgba(128, 128, 128, 0.15);
+  border-radius: 2px;
+}

@@ -1,0 +1,28 @@
+{
+  "id": "task-001",
+  "projectId": "my-project",
+  "title": "Implement user authentication module",
+  "description": "Create a secure authentication system with JWT tokens, password hashing, and session management. Include login, logout, and token refresh endpoints.",
+  "acceptance": "All authentication endpoints working, tests passing, secure password storage, JWT tokens properly generated and validated, documentation complete.",
+  "status": "ready",
+  "phase": "foundation",
+  "complexity": "M",
+  "priority": 1,
+  "assignedRole": "implementer",
+  "assignedAgent": null,
+  "sessionKey": null,
+  "notes": [
+    {
+      "text": "Use bcrypt for password hashing",
+      "createdAt": "2026-02-04T10:00:00.000Z"
+    },
+    {
+      "text": "Token expiry should be configurable",
+      "createdAt": "2026-02-04T10:05:00.000Z"
+    }
+  ],
+  "result": null,
+  "confidence": null,
+  "createdAt": "2026-02-04T09:00:00.000Z",
+  "updatedAt": "2026-02-04T10:05:00.000Z"
+}

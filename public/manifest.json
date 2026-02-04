@@ -1,0 +1,41 @@
+{
+  "name": "Agent Orchestrator Dashboard",
+  "short_name": "Agent Orchestrator",
+  "description": "Real-time monitoring dashboard for autonomous build agents",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#0ea5e9",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": ["development", "productivity", "utilities"],
+  "shortcuts": [
+    {
+      "name": "Activity Feed",
+      "short_name": "Activity",
+      "description": "View recent build activity",
+      "url": "/?tab=activity",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    },
+    {
+      "name": "Turn Log",
+      "short_name": "Turn Log",
+      "description": "View detailed turn history",
+      "url": "/?tab=turnLog",
+      "icons": [{ "src": "/icon-192.png", "sizes": "192x192" }]
+    }
+  ]
+}
